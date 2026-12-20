@@ -202,10 +202,10 @@ int main(void)
 
       HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_RESET);
       HAL_SPI_Transmit(&hspi2, header, 4, 100);
-      HAL_SPI_Transmit(&hspi2, (uint8_t*)&log_entry, sizeof(MetricLog), 100);
+      HAL_SPI_Transmit(&hspi2, (uint8_t*)&log_entry, sizeof(MetricsLog), 100);
       HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_SET);
 
-      g_flash_log_addr += sizeof(MetricLog);
+      g_flash_log_addr += sizeof(MetricsLog);
     }
 
     stats_add(&st_loop, Get_Cycles() - t_loop);
