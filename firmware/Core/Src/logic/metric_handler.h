@@ -5,10 +5,6 @@ extern uint32_t _ebss;
 extern uint32_t _estack;
 #define STACK_FILL_PATTERN 0xAAAAAAAAU
 
-static void inline DWT_Init(void) {
-    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk; 
-    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;           
-}
 
 static inline uint32_t Get_Cycles(void) {
     uint32_t ticks, val, load;
@@ -21,10 +17,6 @@ static inline uint32_t Get_Cycles(void) {
     load = SysTick->LOAD;
     
     return (ticks * (load + 1)) + (load - val);
-}
-
-static inline uint32_t Get_Microseconds(void) {
-    return DWT->CYCCNT / (SystemCoreClock / 1000000U);
 }
 
 typedef struct {

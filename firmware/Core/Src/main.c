@@ -27,6 +27,10 @@
 #include <stdio.h>
 #include <string.h>
 #include "logic/metric_handler.h"
+#include "FreeRTOS.h"
+#include "task.h"
+#include "queue.h"
+#include "semphr.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -69,9 +73,21 @@ extern TIM_HandleTypeDef htim3;
 extern UART_HandleTypeDef huart2;
 
 volatile uint32_t g_event_trigger_cycles = 0;
-volatile uint8_t  g_event_pending = 0;
 volatile uint32_t g_max_latency_cycles = 0;
 uint32_t max_stack_usage = 0;
+
+static metric_stats st_loop = {.name = "loop"};
+static metric_stats st_adc  = {.name = "heliostat"};
+static uint32_t g_flash_log_addr = 0x000000;
+
+static TaskHandle_t hEventTask     = NULL;
+static TaskHandle_t hHeliostatTask = NULL;
+static TaskHandle_t hLoggerTask    = NULL;
+static TaskHandle_t hUartTask      = NULL;
+
+static QueueHandle_t qLog          = NULL;
+static SemaphoreHandle_t spiMutex  = NULL;
+static SemaphoreHandle_t uartMutex = NULL;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -88,6 +104,13 @@ void Run_System_SelfTest(void);
 uint32_t Read_ADC_Channel(uint32_t channel);
 void Process_Pending_Events(void);
 void Proccess_Solar_Tracking(uint32_t raw_north, uint32_t raw_south, uint32_t raw_east, uint32_t raw_west);
+
+void Metrics_PrintTaskStacks(void);
+
+static void vEventTask(void *arg);
+static void vHeliostatTask(void *arg);
+static void vLoggerTask(void *arg);
+static void vUartTask(void *arg);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -95,6 +118,12 @@ void Proccess_Solar_Tracking(uint32_t raw_north, uint32_t raw_south, uint32_t ra
 int _write(int fd, char *p, int n) {
   HAL_UART_Transmit(&huart2, (uint8_t*)p, n, HAL_MAX_DELAY);
 return n;
+}
+
+void configureTimerForRunTimeStats(void) {}
+
+unsigned long getRunTimeCounterValue(void) {
+    return (unsigned long)Get_Cycles();
 }
 /* USER CODE END 0 */
 
@@ -136,8 +165,6 @@ int main(void)
 
   Run_System_SelfTest();
 
-  DWT_Init();
-
   static metric_stats st_loop = {.name = "loop"};
   static metric_stats st_adc = {.name = "heliostat"};
 
@@ -152,7 +179,9 @@ int main(void)
   osKernelInitialize();
 
   /* USER CODE BEGIN RTOS_MUTEX */
-  /* add mutexes, ... */
+  spiMutex  = xSemaphoreCreateMutex();
+  uartMutex = xSemaphoreCreateMutex();
+  configASSERT(spiMutex && uartMutex);
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -164,7 +193,8 @@ int main(void)
   /* USER CODE END RTOS_TIMERS */
 
   /* USER CODE BEGIN RTOS_QUEUES */
-  /* add queues, ... */
+  qLog = xQueueCreate(16, sizeof(MetricsLog));
+  configASSERT(qLog);
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -172,7 +202,10 @@ int main(void)
   defaultTaskHandle = osThreadNew(StartDefaultTask, NULL, &defaultTask_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
-  /* add threads, ... */
+  configASSERT(xTaskCreate(vEventTask, "event", 256, NULL, 5, &hEventTask) == pdPASS);
+  configASSERT(xTaskCreate(vHeliostatTask, "heliostat", 384, NULL, 4, &hHeliostatTask) == pdPASS);
+  configASSERT(xTaskCreate(vLoggerTask, "logger", 384, NULL, 2, &hLoggerTask) == pdPASS);
+  configASSERT(xTaskCreate(vUartTask, "uart", 512, NULL, 1, &hUartTask) == pdPASS);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -188,73 +221,7 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    uint32_t t_loop = Get_Cycles();
-    uint32_t time_now = HAL_GetTick();
-
-    Process_Pending_Events();
     
-    //---ADC---
-    if (time_now - last_adc_tick >= 50) {
-      last_adc_tick = time_now;
-      
-      uint32_t t_adc = Get_Cycles();
-      stats_jitter_add(&st_adc, t_adc, HELIOSTAT_PERIOD_CYCLES);
-
-      uint32_t raw_n = Read_ADC_Channel(ADC_CHANNEL_0);
-      uint32_t raw_s = Read_ADC_Channel(ADC_CHANNEL_1);
-      uint32_t raw_e = Read_ADC_Channel(ADC_CHANNEL_4);
-      uint32_t raw_w = Read_ADC_Channel(ADC_CHANNEL_8);
-
-      Proccess_Solar_Tracking(raw_n, raw_s, raw_e, raw_w);
-      stats_add(&st_adc, Get_Cycles() - t_adc);
-    }
-    if (max_stack_usage == 0 && time_now >= 2000) {
-      max_stack_usage = Get_Max_Stack_Usage();
-    }
-
-    
-    //---UART---
-    if (time_now - last_uart_tick >= 1000) {
-      last_uart_tick = time_now;
-      printf("\nMetrics log\n");
-      printf("Max loop time: %li\n", st_loop.max);
-      printf("ADC jitter: %li\n", st_adc.max_jitter);
-      printf("Latency: %li\n", g_max_latency_cycles);
-      printf("Stack depth: %li\n", max_stack_usage);
-    }
-    //---SPI(Flash)---
-    if (time_now - last_spi2_tick >= 1000) {
-      last_spi2_tick = time_now;
-
-      MetricsLog log_entry = {
-        .timestamp = time_now,
-        .max_loop_time = st_loop.max,
-        .adc_jitter = st_adc.max_jitter,
-        .max_latency = g_max_latency_cycles,
-        .stack_depth = max_stack_usage
-      };
-
-      uint8_t cmd_wren = 0x06;
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_RESET);
-      HAL_SPI_Transmit(&hspi2, &cmd_wren, 1, 10);
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_SET);
-
-      uint8_t header[4] = {
-          0x02,                                    
-          (uint8_t)(g_flash_log_addr >> 16),       
-          (uint8_t)(g_flash_log_addr >> 8),       
-          (uint8_t)(g_flash_log_addr)             
-      };
-
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_RESET);
-      HAL_SPI_Transmit(&hspi2, header, 4, 100);
-      HAL_SPI_Transmit(&hspi2, (uint8_t*)&log_entry, sizeof(MetricsLog), 100);
-      HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_SET);
-
-      g_flash_log_addr += sizeof(MetricsLog);
-    }
-
-    stats_add(&st_loop, Get_Cycles() - t_loop);
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -691,24 +658,145 @@ uint32_t Read_ADC_Channel(uint32_t channel) {
 }
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
-    if (GPIO_Pin == GPIO_PIN_13) { 
-        if (!g_event_pending) {
-            g_event_trigger_cycles = Get_Cycles();
-            g_event_pending = 1;                    
+    if (GPIO_Pin == GPIO_PIN_13 && hEventTask != NULL) {
+        BaseType_t woken = pdFALSE;
+        g_event_trigger_cycles = Get_Cycles();
+        vTaskNotifyGiveFromISR(hEventTask, &woken);
+        portYIELD_FROM_ISR(woken);
+    }
+}
+
+void Metrics_PrintTaskStacks(void) {
+    UBaseType_t count = uxTaskGetNumberOfTasks();
+    TaskStatus_t buf[12];
+    UBaseType_t n = (count > 12U) ? 12U : count;
+    uint32_t total_rt = 0U;
+
+    n = uxTaskGetSystemState(buf, n, &total_rt);
+    for (UBaseType_t i = 0U; i < n; i++) {
+        printf("STACK %s free=%lu words\r\n",
+               buf[i].pcTaskName,
+               (unsigned long)buf[i].usStackHighWaterMark);
+    }
+}
+
+static void vEventTask(void *arg) {
+    (void)arg;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        uint32_t latency = Get_Cycles() - g_event_trigger_cycles;
+        if (latency > g_max_latency_cycles) {
+            g_max_latency_cycles = latency;
         }
     }
 }
 
-void Process_Pending_Events(void) {
-    if (g_event_pending) {
-        uint32_t reaction_cycles = Get_Cycles(); 
-        uint32_t latency = reaction_cycles - g_event_trigger_cycles;
+static void vHeliostatTask(void *arg) {
+    (void)arg;
+    TickType_t last_wake = xTaskGetTickCount();
+    const TickType_t period = pdMS_TO_TICKS(50);
 
-        if (latency > g_max_latency_cycles) {
-            g_max_latency_cycles = latency;
+    static uint32_t prev_t_adc = 0;
+
+    for (;;) {
+        vTaskDelayUntil(&last_wake, period);
+
+        uint32_t t_loop = Get_Cycles();
+        uint32_t t_adc  = t_loop;
+
+        uint32_t actual_period = t_adc - prev_t_adc;
+
+        printf("DBG jitter: actual=%lu expected=%lu max=%lu\r\n",
+                       (unsigned long)actual_period,
+                       (unsigned long)HELIOSTAT_PERIOD_CYCLES,
+                       (unsigned long)st_adc.max_jitter);
+        prev_t_adc = t_adc;
+        
+        stats_jitter_add(&st_adc, t_adc, HELIOSTAT_PERIOD_CYCLES);
+
+        uint32_t raw_n = Read_ADC_Channel(ADC_CHANNEL_0);
+        uint32_t raw_s = Read_ADC_Channel(ADC_CHANNEL_1);
+        uint32_t raw_e = Read_ADC_Channel(ADC_CHANNEL_4);
+        uint32_t raw_w = Read_ADC_Channel(ADC_CHANNEL_8);
+
+        Proccess_Solar_Tracking(raw_n, raw_s, raw_e, raw_w);
+
+        uint32_t adc_elapsed = Get_Cycles() - t_adc;
+        stats_add(&st_adc, adc_elapsed);
+        stats_add(&st_loop, Get_Cycles() - t_loop);
+    }
+}
+
+static void vLoggerTask(void *arg) {
+    (void)arg;
+    MetricsLog log_entry;
+
+    for (;;) {
+        if (xQueueReceive(qLog, &log_entry, portMAX_DELAY) == pdTRUE) {
+            if (xSemaphoreTake(spiMutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+                uint8_t cmd_wren = 0x06;
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_RESET);
+                HAL_SPI_Transmit(&hspi2, &cmd_wren, 1, 10);
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_SET);
+
+                uint8_t header[4] = {
+                    0x02,
+                    (uint8_t)(g_flash_log_addr >> 16),
+                    (uint8_t)(g_flash_log_addr >> 8),
+                    (uint8_t)(g_flash_log_addr)
+                };
+
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_RESET);
+                HAL_SPI_Transmit(&hspi2, header, 4, 100);
+                HAL_SPI_Transmit(&hspi2, (uint8_t*)&log_entry, sizeof(MetricsLog), 100);
+                HAL_GPIO_WritePin(GPIOB, GPIO_PIN_12, GPIO_PIN_SET);
+
+                g_flash_log_addr += sizeof(MetricsLog);
+                xSemaphoreGive(spiMutex);
+            }
+        }
+    }
+}
+
+static void vUartTask(void *arg) {
+    (void)arg;
+    TickType_t last_wake = xTaskGetTickCount();
+    uint32_t log_counter = 0;
+
+    for (;;) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(1000));
+
+        uint32_t now = HAL_GetTick();
+        if (max_stack_usage == 0 && now >= 2000) {
+            max_stack_usage = Get_Max_Stack_Usage();
         }
 
-        g_event_pending = 0;
+        MetricsLog log_entry = {
+            .timestamp     = now,
+            .max_loop_time = st_loop.max,
+            .adc_jitter    = st_adc.max_jitter,
+            .max_latency   = g_max_latency_cycles,
+            .stack_depth   = max_stack_usage
+        };
+        (void)xQueueSend(qLog, &log_entry, 0);
+
+        if (xSemaphoreTake(uartMutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+            printf("\nMetrics log\n");
+            printf("Max loop time: %lu\n", (unsigned long)st_loop.max);
+            printf("ADC jitter: %lu\n", (unsigned long)st_adc.max_jitter);
+            printf("Latency: %lu\n", (unsigned long)g_max_latency_cycles);
+            printf("Stack depth: %lu\n", (unsigned long)max_stack_usage);
+            printf("HEAP free=%u min_ever=%u total=%u\n",
+                   (unsigned)xPortGetFreeHeapSize(),
+                   (unsigned)xPortGetMinimumEverFreeHeapSize(),
+                   (unsigned)configTOTAL_HEAP_SIZE);
+            xSemaphoreGive(uartMutex);
+        }
+
+        log_counter++;
+        if ((log_counter % 5U) == 0U) {
+            Metrics_PrintTaskStacks();
+        }
     }
 }
 /* USER CODE END 4 */
